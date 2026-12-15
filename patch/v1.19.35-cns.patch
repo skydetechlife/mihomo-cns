@@ -1,0 +1,1007 @@
+diff --git a/adapter/outbound/cns.go b/adapter/outbound/cns.go
+new file mode 100644
+index 0000000..dbb03bb
+--- /dev/null
++++ b/adapter/outbound/cns.go
+@@ -0,0 +1,264 @@
++package outbound
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"net"
++	"net/http"
++	"sort"
++	"strconv"
++	"strings"
++
++	N "github.com/metacubex/mihomo/common/net"
++	"github.com/metacubex/mihomo/component/dialer"
++	"github.com/metacubex/mihomo/component/proxydialer"
++	C "github.com/metacubex/mihomo/constant"
++	TC "github.com/metacubex/mihomo/transport/cns"
++)
++
++const (
++	defaultCnsKey  = "Meng"
++	defaultCnsFlag = "httpUDP"
++)
++
++type Cns struct {
++	*Base
++	option *CnsOption
++}
++
++type CnsOption struct {
++	BasicOption
++	Name     string            `proxy:"name"`
++	Server   string            `proxy:"server"`
++	Port     int               `proxy:"port"`
++	Key      string            `proxy:"key,omitempty"`
++	Password string            `proxy:"password,omitempty"`
++	Flag     string            `proxy:"flag,omitempty"`
++	UDP      bool              `proxy:"udp,omitempty"`
++	Headers  map[string]string `proxy:"headers,omitempty"`
++}
++
++// StreamConnContext implements C.ProxyAdapter.
++func (cns *Cns) StreamConnContext(ctx context.Context, conn net.Conn, metadata *C.Metadata) (net.Conn, error) {
++	conn, err := cns.shakeHand(ctx, conn, metadata, false)
++	if err != nil {
++		return nil, err
++	}
++	return TC.NewCnsConn(conn, cns.option.Password), nil
++}
++
++// DialContext implements C.ProxyAdapter.
++func (cns *Cns) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
++	return cns.DialContextWithDialer(ctx, dialer.NewDialer(cns.DialOptions()...), metadata)
++}
++
++// DialContextWithDialer implements C.ProxyAdapter.
++func (cns *Cns) DialContextWithDialer(ctx context.Context, cDialer C.Dialer, metadata *C.Metadata) (_ C.Conn, err error) {
++	cDialer, err = cns.wrapDialer(cDialer)
++	if err != nil {
++		return nil, err
++	}
++
++	conn, err := cDialer.DialContext(ctx, "tcp", cns.addr)
++	if err != nil {
++		return nil, fmt.Errorf("%s connect error: %w", cns.addr, err)
++	}
++	defer func() {
++		safeConnClose(conn, err)
++	}()
++
++	conn, err = cns.StreamConnContext(ctx, conn, metadata)
++	if err != nil {
++		return nil, err
++	}
++	return NewConn(conn, cns), nil
++}
++
++// ListenPacketContext implements C.ProxyAdapter.
++func (cns *Cns) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C.PacketConn, error) {
++	return cns.ListenPacketWithDialer(ctx, dialer.NewDialer(cns.DialOptions()...), metadata)
++}
++
++// ListenPacketWithDialer implements C.ProxyAdapter.
++func (cns *Cns) ListenPacketWithDialer(ctx context.Context, cDialer C.Dialer, metadata *C.Metadata) (_ C.PacketConn, err error) {
++	if !cns.option.UDP {
++		return nil, C.ErrNotSupport
++	}
++	if err = cns.ResolveUDP(ctx, metadata); err != nil {
++		return nil, err
++	}
++	cDialer, err = cns.wrapDialer(cDialer)
++	if err != nil {
++		return nil, err
++	}
++
++	conn, err := cDialer.DialContext(ctx, "tcp", cns.addr)
++	if err != nil {
++		return nil, fmt.Errorf("%s connect error: %w", cns.addr, err)
++	}
++	defer func() {
++		safeConnClose(conn, err)
++	}()
++
++	conn, err = cns.shakeHand(ctx, conn, metadata, true)
++	if err != nil {
++		return nil, err
++	}
++	return NewPacketConn(TC.NewUDPPacketConn(conn, cns.option.Password), cns), nil
++}
++
++// SupportWithDialer implements C.ProxyAdapter.
++func (cns *Cns) SupportWithDialer() C.NetWork {
++	if cns.option.UDP {
++		return C.ALLNet
++	}
++	return C.TCP
++}
++
++// ProxyInfo implements C.ProxyAdapter.
++func (cns *Cns) ProxyInfo() C.ProxyInfo {
++	info := cns.Base.ProxyInfo()
++	info.DialerProxy = cns.option.DialerProxy
++	return info
++}
++
++func (cns *Cns) wrapDialer(cDialer C.Dialer) (C.Dialer, error) {
++	if cns.option.DialerProxy == "" {
++		return cDialer, nil
++	}
++	return proxydialer.NewByName(cns.option.DialerProxy, cns.option.NewTunnel()), nil
++}
++
++func (cns *Cns) shakeHand(ctx context.Context, conn net.Conn, metadata *C.Metadata, udp bool) (_ net.Conn, err error) {
++	if ctx.Done() != nil {
++		done := N.SetupContextForConn(ctx, conn)
++		defer done(&err)
++	}
++
++	request, err := cns.requestHeader(metadata, udp)
++	if err != nil {
++		return nil, err
++	}
++	if err = writeCnsRequest(conn, request); err != nil {
++		return nil, fmt.Errorf("write CNS handshake: %w", err)
++	}
++
++	bufferedConn := N.NewBufferedConn(conn)
++	response, err := http.ReadResponse(bufferedConn.Reader(), &http.Request{Method: http.MethodConnect})
++	if err != nil {
++		return nil, fmt.Errorf("read CNS handshake: %w", err)
++	}
++	if response.StatusCode != http.StatusOK {
++		return nil, fmt.Errorf("CNS handshake rejected: %s", response.Status)
++	}
++	return bufferedConn, nil
++}
++
++func (cns *Cns) requestHeader(metadata *C.Metadata, udp bool) (string, error) {
++	if metadata == nil || !metadata.Valid() || metadata.DstPort == 0 {
++		return "", errors.New("invalid CNS destination metadata")
++	}
++
++	encodedTarget := TC.EncryptHost(metadata.RemoteAddress(), cns.option.Password)
++	var builder strings.Builder
++	builder.Grow(160 + len(encodedTarget))
++	builder.WriteString("CONNECT / HTTP/1.1\r\n")
++	// The CNS server selects the first occurrence of Proxy_key, so keep the
++	// target-bearing field before camouflage headers (notably when key=Host).
++	builder.WriteString(cns.option.Key)
++	builder.WriteString(": ")
++	builder.WriteString(encodedTarget)
++	builder.WriteString("\r\n")
++	if udp {
++		builder.WriteString(cns.option.Flag)
++		builder.WriteString("\r\n")
++	}
++
++	headers := make(map[string]string, len(cns.option.Headers)+3)
++	headers["Host"] = cns.option.Server
++	headers["DNT"] = "1"
++	headers["Connection"] = "keep-alive"
++	for key, value := range cns.option.Headers {
++		if strings.ContainsAny(key, "\r\n") || strings.ContainsAny(value, "\r\n") {
++			return "", fmt.Errorf("invalid CNS header %q", key)
++		}
++		for existingKey := range headers {
++			if strings.EqualFold(existingKey, key) {
++				delete(headers, existingKey)
++			}
++		}
++		headers[key] = value
++	}
++
++	keys := make([]string, 0, len(headers))
++	for key := range headers {
++		keys = append(keys, key)
++	}
++	sort.Strings(keys)
++	for _, key := range keys {
++		builder.WriteString(key)
++		builder.WriteString(": ")
++		builder.WriteString(headers[key])
++		builder.WriteString("\r\n")
++	}
++
++	builder.WriteString("\r\n")
++	return builder.String(), nil
++}
++
++func writeCnsRequest(conn net.Conn, request string) error {
++	data := []byte(request)
++	for len(data) > 0 {
++		n, err := conn.Write(data)
++		if n > 0 {
++			data = data[n:]
++		}
++		if err != nil {
++			return err
++		}
++		if n == 0 {
++			return errors.New("short CNS handshake write")
++		}
++	}
++	return nil
++}
++
++func NewCns(option CnsOption) (*Cns, error) {
++	if option.Name == "" {
++		return nil, errors.New("missing CNS name")
++	}
++	if option.Server == "" {
++		return nil, errors.New("missing CNS server")
++	}
++	if option.Port < 1 || option.Port > 65535 {
++		return nil, fmt.Errorf("invalid CNS port: %d", option.Port)
++	}
++	if option.Key == "" {
++		option.Key = defaultCnsKey
++	}
++	if option.Flag == "" {
++		option.Flag = defaultCnsFlag
++	}
++	if strings.ContainsAny(option.Key, "\r\n") {
++		return nil, errors.New("invalid CNS key")
++	}
++	if strings.ContainsAny(option.Flag, "\r\n") {
++		return nil, errors.New("invalid CNS UDP flag")
++	}
++
++	return &Cns{
++		Base: &Base{
++			name:   option.Name,
++			addr:   net.JoinHostPort(option.Server, strconv.Itoa(option.Port)),
++			tp:     C.Cns,
++			udp:    option.UDP,
++			tfo:    option.TFO,
++			mpTcp:  option.MPTCP,
++			iface:  option.Interface,
++			rmark:  option.RoutingMark,
++			prefer: option.IPVersion,
++		},
++		option: &option,
++	}, nil
++}
+diff --git a/adapter/outbound/cns_test.go b/adapter/outbound/cns_test.go
+new file mode 100644
+index 0000000..f00bcc2
+--- /dev/null
++++ b/adapter/outbound/cns_test.go
+@@ -0,0 +1,151 @@
++package outbound
++
++import (
++	"bufio"
++	"context"
++	"io"
++	"net"
++	"strings"
++	"testing"
++
++	C "github.com/metacubex/mihomo/constant"
++	TC "github.com/metacubex/mihomo/transport/cns"
++)
++
++func TestCnsRequestHeaderDefaults(t *testing.T) {
++	adapter, err := NewCns(CnsOption{
++		Name:     "cns-test",
++		Server:   "cns.example",
++		Port:     23333,
++		Password: "secret",
++		UDP:      true,
++		Headers: map[string]string{
++			"Host": "camouflage.example",
++		},
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if adapter.option.Key != defaultCnsKey {
++		t.Fatalf("default key = %q", adapter.option.Key)
++	}
++	if adapter.option.Flag != defaultCnsFlag {
++		t.Fatalf("default UDP flag = %q", adapter.option.Flag)
++	}
++
++	metadata := &C.Metadata{Host: "target.example", DstPort: 443}
++	header, err := adapter.requestHeader(metadata, true)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !strings.HasPrefix(header, "CONNECT / HTTP/1.1\r\n") {
++		t.Fatalf("unexpected request line: %q", header)
++	}
++	if !strings.Contains(header, "Host: camouflage.example\r\n") {
++		t.Fatalf("custom Host header missing: %q", header)
++	}
++	wantTarget := defaultCnsKey + ": " + TC.EncryptHost(metadata.RemoteAddress(), "secret") + "\r\n"
++	if !strings.Contains(header, wantTarget) {
++		t.Fatalf("encrypted target header missing: %q", header)
++	}
++	if !strings.Contains(header, defaultCnsFlag+"\r\n") {
++		t.Fatalf("UDP flag missing: %q", header)
++	}
++}
++
++func TestCnsTargetPrecedesCamouflageWhenKeyIsHost(t *testing.T) {
++	adapter, err := NewCns(CnsOption{
++		Name:     "cns-test",
++		Server:   "cns.example",
++		Port:     23333,
++		Key:      "Host",
++		Password: "secret",
++		Headers: map[string]string{
++			"host": "camouflage.example",
++		},
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	header, err := adapter.requestHeader(&C.Metadata{Host: "target.example", DstPort: 443}, false)
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	wantPrefix := "CONNECT / HTTP/1.1\r\nHost: " + TC.EncryptHost("target.example:443", "secret") + "\r\n"
++	if !strings.HasPrefix(header, wantPrefix) {
++		t.Fatalf("target key is not the first Host occurrence: %q", header)
++	}
++	if strings.Count(strings.ToLower(header), "host: camouflage.example\r\n") != 1 {
++		t.Fatalf("case-insensitive Host override was not applied once: %q", header)
++	}
++}
++
++func TestCnsHandshakePreservesBufferedTunnelData(t *testing.T) {
++	clientRaw, serverRaw := net.Pipe()
++	defer clientRaw.Close()
++	defer serverRaw.Close()
++
++	adapter, err := NewCns(CnsOption{
++		Name:     "cns-test",
++		Server:   "127.0.0.1",
++		Port:     23333,
++		Password: "secret",
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	const tunnelPayload = "first bytes after CNS response"
++	serverErr := make(chan error, 1)
++	go func() {
++		reader := bufio.NewReader(serverRaw)
++		var request strings.Builder
++		for {
++			line, readErr := reader.ReadString('\n')
++			if readErr != nil {
++				serverErr <- readErr
++				return
++			}
++			request.WriteString(line)
++			if strings.HasSuffix(request.String(), "\r\n\r\n") {
++				break
++			}
++		}
++		if !strings.Contains(request.String(), defaultCnsKey) {
++			serverErr <- &cnsTestMismatchError{got: request.String(), want: "CNS key header"}
++			return
++		}
++
++		encrypted := []byte(tunnelPayload)
++		TC.Xorcrypt(encrypted, []byte("secret"), 0)
++		response := append([]byte("HTTP/1.1 200 Connection established\r\nConnection: keep-alive\r\n\r\n"), encrypted...)
++		_, writeErr := serverRaw.Write(response)
++		serverErr <- writeErr
++	}()
++
++	metadata := &C.Metadata{Host: "target.example", DstPort: 443}
++	conn, err := adapter.StreamConnContext(context.Background(), clientRaw, metadata)
++	if err != nil {
++		t.Fatal(err)
++	}
++	received := make([]byte, len(tunnelPayload))
++	if _, err := io.ReadFull(conn, received); err != nil {
++		t.Fatal(err)
++	}
++	if string(received) != tunnelPayload {
++		t.Fatalf("tunnel payload = %q, want %q", received, tunnelPayload)
++	}
++	if err := <-serverErr; err != nil {
++		t.Fatal(err)
++	}
++}
++
++type cnsTestMismatchError struct {
++	got  string
++	want string
++}
++
++func (e *cnsTestMismatchError) Error() string {
++	return "payload mismatch: got " + e.got + ", want " + e.want
++}
+diff --git a/adapter/parser.go b/adapter/parser.go
+index 065bcc2..036fdb9 100644
+--- a/adapter/parser.go
++++ b/adapter/parser.go
+@@ -55,6 +55,13 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
+ 			break
+ 		}
+ 		proxy, err = outbound.NewHttp(*httpOption)
++	case "cns":
++		cnsOption := &outbound.CnsOption{BasicOption: basicOption}
++		err = decoder.Decode(mapping, cnsOption)
++		if err != nil {
++			break
++		}
++		proxy, err = outbound.NewCns(*cnsOption)
+ 	case "vmess":
+ 		vmessOption := &outbound.VmessOption{BasicOption: basicOption}
+ 		err = decoder.Decode(mapping, vmessOption)
+diff --git a/adapter/parser_cns_test.go b/adapter/parser_cns_test.go
+new file mode 100644
+index 0000000..0072a4a
+--- /dev/null
++++ b/adapter/parser_cns_test.go
+@@ -0,0 +1,32 @@
++package adapter
++
++import (
++	"testing"
++
++	C "github.com/metacubex/mihomo/constant"
++)
++
++func TestParseCnsProxy(t *testing.T) {
++	proxy, err := ParseProxy(map[string]any{
++		"name":     "cns-test",
++		"type":     "cns",
++		"server":   "127.0.0.1",
++		"port":     23333,
++		"key":      "Meng",
++		"password": "secret",
++		"flag":     "httpUDP",
++		"udp":      true,
++		"headers": map[string]any{
++			"Host": "camouflage.example",
++		},
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if proxy.Type() != C.Cns {
++		t.Fatalf("proxy type = %s, want Cns", proxy.Type())
++	}
++	if !proxy.SupportUDP() {
++		t.Fatal("parsed CNS proxy does not advertise UDP support")
++	}
++}
+diff --git a/constant/adapters.go b/constant/adapters.go
+index 9b0b70c..2380d92 100644
+--- a/constant/adapters.go
++++ b/constant/adapters.go
+@@ -55,6 +55,7 @@ const (
+ 	ZeroTier
+ 	EasyTier
+ 	GostRelay
++	Cns
+ )
+ 
+ const (
+@@ -224,6 +225,8 @@ func (at AdapterType) String() string {
+ 		return "Mieru"
+ 	case AnyTLS:
+ 		return "AnyTLS"
++	case Cns:
++		return "Cns"
+ 	case Sudoku:
+ 		return "Sudoku"
+ 	case Masque:
+diff --git a/transport/cns/enc.go b/transport/cns/enc.go
+new file mode 100644
+index 0000000..d61e8a1
+--- /dev/null
++++ b/transport/cns/enc.go
+@@ -0,0 +1,35 @@
++package cns
++
++import "encoding/base64"
++
++// Xorcrypt applies the CNS stream cipher in place and returns the next key
++// position. CNS deliberately uses the same operation for encryption and
++// decryption.
++func Xorcrypt(data, password []byte, passwordSub int) int {
++	if len(password) == 0 {
++		return 0
++	}
++
++	passwordSub %= len(password)
++	for i := range data {
++		data[i] ^= password[passwordSub] | byte(passwordSub)
++		passwordSub++
++		if passwordSub == len(password) {
++			passwordSub = 0
++		}
++	}
++	return passwordSub
++}
++
++// EncryptHost encodes the target address for the CNS request header. The
++// trailing NUL is part of the protocol and is removed by the server after
++// decryption.
++func EncryptHost(host, password string) string {
++	if password == "" {
++		return host
++	}
++
++	data := append([]byte(host), 0)
++	Xorcrypt(data, []byte(password), 0)
++	return base64.StdEncoding.EncodeToString(data)
++}
+diff --git a/transport/cns/enc_test.go b/transport/cns/enc_test.go
+new file mode 100644
+index 0000000..7cb5aa1
+--- /dev/null
++++ b/transport/cns/enc_test.go
+@@ -0,0 +1,42 @@
++package cns
++
++import (
++	"encoding/base64"
++	"testing"
++)
++
++func TestXorcryptKeepsStreamPosition(t *testing.T) {
++	password := []byte("key")
++	plain := []byte("CNS stream payload")
++	encrypted := append([]byte(nil), plain...)
++
++	sub := Xorcrypt(encrypted[:5], password, 0)
++	Xorcrypt(encrypted[5:], password, sub)
++	if string(encrypted) == string(plain) {
++		t.Fatal("ciphertext unexpectedly equals plaintext")
++	}
++
++	sub = Xorcrypt(encrypted[:2], password, 0)
++	sub = Xorcrypt(encrypted[2:11], password, sub)
++	Xorcrypt(encrypted[11:], password, sub)
++	if string(encrypted) != string(plain) {
++		t.Fatalf("round trip = %q, want %q", encrypted, plain)
++	}
++}
++
++func TestEncryptHost(t *testing.T) {
++	if got := EncryptHost("example.com:443", ""); got != "example.com:443" {
++		t.Fatalf("unencrypted host = %q", got)
++	}
++
++	const password = "key"
++	got := EncryptHost("example.com:443", password)
++	data, err := base64.StdEncoding.DecodeString(got)
++	if err != nil {
++		t.Fatal(err)
++	}
++	Xorcrypt(data, []byte(password), 0)
++	if want := "example.com:443\x00"; string(data) != want {
++		t.Fatalf("decoded host = %q, want %q", data, want)
++	}
++}
+diff --git a/transport/cns/tcp.go b/transport/cns/tcp.go
+new file mode 100644
+index 0000000..f745895
+--- /dev/null
++++ b/transport/cns/tcp.go
+@@ -0,0 +1,70 @@
++package cns
++
++import (
++	"io"
++	"net"
++	"sync"
++)
++
++// CnsConn encrypts and decrypts a CNS TCP stream. Each direction has an
++// independent cipher position, as required by the CNS server.
++type CnsConn struct {
++	net.Conn
++	password []byte
++
++	readMu   sync.Mutex
++	readSub  int
++	writeMu  sync.Mutex
++	writeSub int
++}
++
++func NewCnsConn(conn net.Conn, password string) *CnsConn {
++	return &CnsConn{
++		Conn:     conn,
++		password: []byte(password),
++	}
++}
++
++func (c *CnsConn) Read(p []byte) (int, error) {
++	c.readMu.Lock()
++	defer c.readMu.Unlock()
++
++	n, err := c.Conn.Read(p)
++	if n > 0 {
++		c.readSub = Xorcrypt(p[:n], c.password, c.readSub)
++	}
++	return n, err
++}
++
++func (c *CnsConn) Write(p []byte) (int, error) {
++	c.writeMu.Lock()
++	defer c.writeMu.Unlock()
++
++	if len(p) == 0 {
++		return 0, nil
++	}
++
++	data := append([]byte(nil), p...)
++	nextSub := Xorcrypt(data, c.password, c.writeSub)
++	if err := writeFull(c.Conn, data); err != nil {
++		return 0, err
++	}
++	c.writeSub = nextSub
++	return len(p), nil
++}
++
++func writeFull(writer io.Writer, data []byte) error {
++	for len(data) > 0 {
++		n, err := writer.Write(data)
++		if n > 0 {
++			data = data[n:]
++		}
++		if err != nil {
++			return err
++		}
++		if n == 0 {
++			return io.ErrShortWrite
++		}
++	}
++	return nil
++}
+diff --git a/transport/cns/tcp_test.go b/transport/cns/tcp_test.go
+new file mode 100644
+index 0000000..39a3e25
+--- /dev/null
++++ b/transport/cns/tcp_test.go
+@@ -0,0 +1,70 @@
++package cns
++
++import (
++	"io"
++	"net"
++	"testing"
++)
++
++func TestCnsConnBidirectionalStream(t *testing.T) {
++	clientRaw, serverRaw := net.Pipe()
++	defer clientRaw.Close()
++	defer serverRaw.Close()
++
++	const password = "secret"
++	client := NewCnsConn(clientRaw, password)
++	clientPayload := []byte("client payload split across cipher cycles")
++	serverPayload := []byte("server reply in differently sized writes")
++
++	serverErr := make(chan error, 1)
++	go func() {
++		received := make([]byte, len(clientPayload))
++		if _, err := io.ReadFull(serverRaw, received); err != nil {
++			serverErr <- err
++			return
++		}
++		Xorcrypt(received, []byte(password), 0)
++		if string(received) != string(clientPayload) {
++			serverErr <- &payloadMismatchError{got: string(received), want: string(clientPayload)}
++			return
++		}
++
++		encrypted := append([]byte(nil), serverPayload...)
++		Xorcrypt(encrypted, []byte(password), 0)
++		if _, err := serverRaw.Write(encrypted[:7]); err != nil {
++			serverErr <- err
++			return
++		}
++		if _, err := serverRaw.Write(encrypted[7:]); err != nil {
++			serverErr <- err
++			return
++		}
++		serverErr <- nil
++	}()
++
++	if _, err := client.Write(clientPayload[:9]); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := client.Write(clientPayload[9:]); err != nil {
++		t.Fatal(err)
++	}
++	received := make([]byte, len(serverPayload))
++	if _, err := io.ReadFull(client, received); err != nil {
++		t.Fatal(err)
++	}
++	if string(received) != string(serverPayload) {
++		t.Fatalf("reply = %q, want %q", received, serverPayload)
++	}
++	if err := <-serverErr; err != nil {
++		t.Fatal(err)
++	}
++}
++
++type payloadMismatchError struct {
++	got  string
++	want string
++}
++
++func (e *payloadMismatchError) Error() string {
++	return "payload mismatch: got " + e.got + ", want " + e.want
++}
+diff --git a/transport/cns/udp.go b/transport/cns/udp.go
+new file mode 100644
+index 0000000..72a54e4
+--- /dev/null
++++ b/transport/cns/udp.go
+@@ -0,0 +1,179 @@
++package cns
++
++import (
++	"encoding/binary"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"sync"
++	"time"
++)
++
++const (
++	cnsAtypIPv4 = 1
++	cnsAtypIPv6 = 3
++
++	cnsIPv4HeaderLen = 12
++	cnsIPv6HeaderLen = 24
++	cnsMaxFrameLen   = 1<<16 - 1
++)
++
++// OverTCPPacketConn carries CNS UDP packets over a single TCP connection.
++type OverTCPPacketConn struct {
++	conn     net.Conn
++	password []byte
++
++	readMu   sync.Mutex
++	readSub  int
++	writeMu  sync.Mutex
++	writeSub int
++}
++
++func NewUDPPacketConn(conn net.Conn, password string) *OverTCPPacketConn {
++	return &OverTCPPacketConn{
++		conn:     conn,
++		password: []byte(password),
++	}
++}
++
++func (c *OverTCPPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
++	c.readMu.Lock()
++	defer c.readMu.Unlock()
++
++	var lengthBytes [2]byte
++	if err := c.readAndDecrypt(lengthBytes[:]); err != nil {
++		return 0, nil, err
++	}
++
++	bodyLen := int(binary.LittleEndian.Uint16(lengthBytes[:]))
++	if bodyLen < cnsIPv4HeaderLen-2 {
++		return 0, nil, fmt.Errorf("invalid CNS UDP frame length: %d", bodyLen)
++	}
++	body := make([]byte, bodyLen)
++	if err := c.readAndDecrypt(body); err != nil {
++		return 0, nil, err
++	}
++
++	if body[0] != 0 || body[1] != 0 || body[2] != 0 {
++		return 0, nil, errors.New("invalid CNS UDP frame prefix")
++	}
++
++	var (
++		ip      net.IP
++		port    uint16
++		payload []byte
++	)
++	switch body[3] {
++	case cnsAtypIPv4:
++		if len(body) < cnsIPv4HeaderLen-2 {
++			return 0, nil, errors.New("short CNS IPv4 UDP frame")
++		}
++		ip = net.IP(append([]byte(nil), body[4:8]...))
++		port = binary.BigEndian.Uint16(body[8:10])
++		payload = body[10:]
++	case cnsAtypIPv6:
++		if len(body) < cnsIPv6HeaderLen-2 {
++			return 0, nil, errors.New("short CNS IPv6 UDP frame")
++		}
++		ip = net.IP(append([]byte(nil), body[4:20]...))
++		port = binary.BigEndian.Uint16(body[20:22])
++		payload = body[22:]
++	default:
++		return 0, nil, fmt.Errorf("unsupported CNS UDP address type: %d", body[3])
++	}
++
++	n := copy(p, payload)
++	return n, &net.UDPAddr{IP: ip, Port: int(port)}, nil
++}
++
++func (c *OverTCPPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
++	udpAddr, err := asUDPAddr(addr)
++	if err != nil {
++		return 0, err
++	}
++
++	var (
++		atyp      byte
++		ip        net.IP
++		headerLen int
++	)
++	if ipv4 := udpAddr.IP.To4(); ipv4 != nil {
++		atyp = cnsAtypIPv4
++		ip = ipv4
++		headerLen = cnsIPv4HeaderLen
++	} else if ipv6 := udpAddr.IP.To16(); ipv6 != nil {
++		atyp = cnsAtypIPv6
++		ip = ipv6
++		headerLen = cnsIPv6HeaderLen
++	} else {
++		return 0, errors.New("invalid CNS UDP destination IP")
++	}
++
++	frameLen := headerLen + len(p)
++	if frameLen-2 > cnsMaxFrameLen {
++		return 0, fmt.Errorf("CNS UDP packet too large: %d", len(p))
++	}
++	frame := make([]byte, frameLen)
++	binary.LittleEndian.PutUint16(frame[:2], uint16(frameLen-2))
++	frame[5] = atyp
++	copy(frame[6:], ip)
++	portOffset := 6 + len(ip)
++	binary.BigEndian.PutUint16(frame[portOffset:portOffset+2], uint16(udpAddr.Port))
++	copy(frame[headerLen:], p)
++
++	c.writeMu.Lock()
++	defer c.writeMu.Unlock()
++
++	nextSub := Xorcrypt(frame, c.password, c.writeSub)
++	if err := writeFull(c.conn, frame); err != nil {
++		return 0, err
++	}
++	c.writeSub = nextSub
++	return len(p), nil
++}
++
++func (c *OverTCPPacketConn) readAndDecrypt(data []byte) error {
++	if _, err := io.ReadFull(c.conn, data); err != nil {
++		return err
++	}
++	c.readSub = Xorcrypt(data, c.password, c.readSub)
++	return nil
++}
++
++func (c *OverTCPPacketConn) Close() error {
++	return c.conn.Close()
++}
++
++func (c *OverTCPPacketConn) LocalAddr() net.Addr {
++	return c.conn.LocalAddr()
++}
++
++func (c *OverTCPPacketConn) SetDeadline(t time.Time) error {
++	return c.conn.SetDeadline(t)
++}
++
++func (c *OverTCPPacketConn) SetReadDeadline(t time.Time) error {
++	return c.conn.SetReadDeadline(t)
++}
++
++func (c *OverTCPPacketConn) SetWriteDeadline(t time.Time) error {
++	return c.conn.SetWriteDeadline(t)
++}
++
++func asUDPAddr(addr net.Addr) (*net.UDPAddr, error) {
++	if addr == nil {
++		return nil, errors.New("nil CNS UDP destination")
++	}
++	if udpAddr, ok := addr.(*net.UDPAddr); ok {
++		if udpAddr.Port < 0 || udpAddr.Port > 65535 {
++			return nil, fmt.Errorf("invalid CNS UDP port: %d", udpAddr.Port)
++		}
++		return udpAddr, nil
++	}
++	udpAddr, err := net.ResolveUDPAddr("udp", addr.String())
++	if err != nil {
++		return nil, fmt.Errorf("resolve CNS UDP destination: %w", err)
++	}
++	return udpAddr, nil
++}
+diff --git a/transport/cns/udp_test.go b/transport/cns/udp_test.go
+new file mode 100644
+index 0000000..bf3497e
+--- /dev/null
++++ b/transport/cns/udp_test.go
+@@ -0,0 +1,71 @@
++package cns
++
++import (
++	"net"
++	"testing"
++)
++
++func TestUDPPacketConnIPv4AndIPv6(t *testing.T) {
++	clientRaw, serverRaw := net.Pipe()
++	defer clientRaw.Close()
++	defer serverRaw.Close()
++
++	client := NewUDPPacketConn(clientRaw, "udp-password")
++	server := NewUDPPacketConn(serverRaw, "udp-password")
++
++	tests := []struct {
++		name    string
++		addr    *net.UDPAddr
++		payload []byte
++	}{
++		{
++			name:    "IPv4",
++			addr:    &net.UDPAddr{IP: net.IPv4(8, 8, 8, 8), Port: 53},
++			payload: []byte("ipv4 dns payload"),
++		},
++		{
++			name:    "IPv6",
++			addr:    &net.UDPAddr{IP: net.ParseIP("2001:4860:4860::8888"), Port: 5353},
++			payload: []byte("ipv6 dns payload"),
++		},
++	}
++
++	for _, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			writeResult := make(chan error, 1)
++			go func() {
++				_, err := client.WriteTo(test.payload, test.addr)
++				writeResult <- err
++			}()
++
++			buffer := make([]byte, 256)
++			n, addr, err := server.ReadFrom(buffer)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if err := <-writeResult; err != nil {
++				t.Fatal(err)
++			}
++			if string(buffer[:n]) != string(test.payload) {
++				t.Fatalf("payload = %q, want %q", buffer[:n], test.payload)
++			}
++
++			got := addr.(*net.UDPAddr)
++			if !got.IP.Equal(test.addr.IP) || got.Port != test.addr.Port {
++				t.Fatalf("address = %s, want %s", got, test.addr)
++			}
++		})
++	}
++}
++
++func TestUDPPacketConnRejectsOversizedPacket(t *testing.T) {
++	clientRaw, serverRaw := net.Pipe()
++	defer clientRaw.Close()
++	defer serverRaw.Close()
++
++	conn := NewUDPPacketConn(clientRaw, "")
++	payload := make([]byte, cnsMaxFrameLen)
++	if _, err := conn.WriteTo(payload, &net.UDPAddr{IP: net.IPv4(1, 1, 1, 1), Port: 53}); err == nil {
++		t.Fatal("oversized packet was accepted")
++	}
++}
